@@ -54,12 +54,62 @@ qsub make_catalogs/run_richness_full_gravity.pbs
 qstat -u "$USER"
 ```
 
-Four ranks, one node, 128 GB, 24-hour cap (not a runtime estimate).
-The intermediary preparation is serial. Matching is on rank 0; the four random
-files are distributed over four ranks. More ranks will not accelerate that stage.
+Eight ranks, one node, 128 GB, 24-hour cap (not a runtime estimate).
+The intermediary preparation is serial. The matching stage reads BGS once on
+rank zero and shares its filtered numeric columns using MPI shared memory.
+Clusters are assigned round-robin to all ranks, with at most one cluster
+difference in assigned counts; each rank processes batches of 100. Each rank
+has a private SkyCoord and spatial tree. This is NOT zero-copy for every
+intermediate array, and RAM/runtime must be measured on Gravity. The earlier
+central-preparation stage separately reads BGS; only the matching stage is
+read-once. Multi-node matching is rejected explicitly.
+
+Batch shards are saved beside the output prefix in `*_matching_shards/`, with
+`matching_summary.json` giving ownership, pair counts and per-rank times.
+These shards are not an automatic resume mechanism. Final merging and weights
+remain on rank zero. The four random files still use four active counting ranks,
+and are not loaded eight times. The launcher follows PBS_NP.
 Outputs are under `catalogs/gravity_full_JOBID/`. Existing catalogs are not
 overwritten. Native MPI and PBS submission must be validated on Gravity; the
 local tests do not establish remote compatibility.
+
+### Eight-rank validation on the same smoke sample
+
+For a NEW 200-cluster test (not reusing the 25-cluster intermediary):
+
+```bash
+qsub -N richness-200 -q debug -l nodes=1:ppn=8,mem=128gb,walltime=03:00:00 \
+  -v MAX_CLUSTERS=200,RM_INPUT= \
+  make_catalogs/run_richness_full_gravity.pbs
+```
+
+The empty RM_INPUT requests fresh intermediary preparation. There may be fewer
+than 200 final clusters after spectroscopic-redshift and matching selections.
+Output is still named `catalogs/gravity_full_JOBID/`; the log records the limit.
+This run builds the intermediary serially, then matches across eight ranks.
+It produces pre-continuum richness, not a final continuum-subtracted catalog.
+
+Run this before full production. It reuses the previous intermediary, avoiding
+another central-preparation run. Replace the path if using a different smoke job.
+
+```bash
+RM_INPUT=$(find "$PWD/catalogs" -path '*gravity_smoke_459370*/redmapper_catalog_mem_combined.pkl' -print -quit)
+test -f "$RM_INPUT" || { echo "Missing smoke intermediary"; exit 1; }
+qsub -q debug -l walltime=03:00:00 \
+  -v RM_INPUT="$RM_INPUT",MAX_CLUSTERS=25 \
+  make_catalogs/run_richness_full_gravity.pbs
+```
+
+Compare the serial and MPI FITS files sorted by `(ID, TARGETID)`: pair IDs,
+R_PROJ_HMPC, DZ_CLUSTER, RM_gal_flag, P_member, IS_CENTRAL, and all weight and
+richness columns must agree within numerical tolerance. The synthetic test
+`tests/mpi_matching_check.py` also compares the parallel matcher against serial:
+
+```bash
+mpirun -np 8 "$CONDA_PREFIX/bin/python" tests/mpi_matching_check.py
+```
+
+Run MPI checks inside an eight-core compute allocation, not on a login node.
 
 ## Continuum after reviewing counts
 

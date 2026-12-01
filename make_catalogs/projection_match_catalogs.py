@@ -40,13 +40,15 @@ import json
 import sys
 from pathlib import Path
 import warnings
+import time
+from contextlib import contextmanager
 
 import astropy.units as u
 import astropy.cosmology.units as cu
 import numpy as np
 import pandas as pd
 from astropy.cosmology import Planck18
-from astropy.table import Table, join, unique
+from astropy.table import Table, join, unique, vstack
 from astropy.coordinates import SkyCoord
 from scipy.integrate import quad
 from scipy.spatial import KDTree
@@ -610,6 +612,7 @@ def match_bgs_to_clusters_projected(
     bgs: Table,
     aperture_hmpc: float = PROJECTED_APERTURE_HMPC,
     dz_abs_max: float = DZ_ABS_MAX,
+    bgs_coord=None,
 ) -> Table:
     """
     Match BGS galaxies to redMaPPer cluster centers in projected radius.
@@ -622,8 +625,11 @@ def match_bgs_to_clusters_projected(
     3. Keep pairs with R_perp < aperture_hmpc.
     4. Apply a broad redshift-difference sanity cut.
     """
+    if not len(rm_clus) or not len(bgs):
+        return Table()
     rm_coord = SkyCoord(ra=rm_clus["RA_central"] * u.deg, dec=rm_clus["DEC_central"] * u.deg)
-    bgs_coord = SkyCoord(ra=bgs["RA_BGS"] * u.deg, dec=bgs["DEC_BGS"] * u.deg)
+    if bgs_coord is None:
+        bgs_coord = SkyCoord(ra=bgs["RA_BGS"] * u.deg, dec=bgs["DEC_BGS"] * u.deg)
 
     theta_deg = angular_radius_deg_from_hmpc(aperture_hmpc, rm_clus["Z_SPEC_central"])
     max_theta = np.nanmax(theta_deg) * u.deg
@@ -667,6 +673,137 @@ def match_bgs_to_clusters_projected(
 
     matched = unique(matched, keys=["ID", "TARGETID"])
     return matched
+
+
+@contextmanager
+def shared_bgs_catalog(comm, path):
+    """One filtered BGS read on rank zero; numeric columns shared on one node.
+
+    Only the required/optional columns retained by load_bgs_catalog are shared.
+    Coordinate objects and KD trees remain private per rank. Views must not
+    outlive this context. A second node is rejected rather than duplicated.
+    """
+    node = comm.Split_type(MPI.COMM_TYPE_SHARED, key=comm.rank)
+    if not comm.allreduce(node.size == comm.size, op=MPI.LAND):
+        node.Free()
+        raise ValueError('Shared BGS matching requires all MPI ranks on one node')
+    windows = []
+    shared = Table()
+    try:
+        original = load_bgs_catalog(path) if comm.rank == 0 else None
+        if comm.rank == 0:
+            for col in original.itercols():
+                if col.dtype.kind not in 'biuf' or col.ndim != 1:
+                    raise TypeError(f'Unsupported shared column {col.name}: {col.dtype}')
+                if np.any(np.ma.getmaskarray(col)):
+                    raise ValueError(f'Masked shared column {col.name}; resolve missing values first')
+            metadata = [(name, len(original), original[name].dtype.newbyteorder('=').str)
+                        for name in original.colnames]
+        else:
+            metadata = None
+        metadata = comm.bcast(metadata, root=0)
+        if comm.rank == 0:
+            shared_bytes = sum(length*np.dtype(dtype).itemsize for _, length, dtype in metadata)
+            print(f'Sharing {shared_bytes / 1024**3:.3f} GiB of BGS columns across '
+                  f'{comm.size} ranks (private coordinate trees are additional)', flush=True)
+        for name, length, dtype_str in metadata:
+            dtype = np.dtype(dtype_str)
+            win = MPI.Win.Allocate_shared(length*dtype.itemsize if comm.rank == 0 else 0,
+                                          dtype.itemsize, comm=node)
+            windows.append(win)
+            buffer, _ = win.Shared_query(0)
+            array = np.ndarray((length,), dtype=dtype, buffer=buffer)
+            win.Lock_all()
+            if comm.rank == 0:
+                array[:] = original[name]
+            win.Sync()
+            node.Barrier()
+            win.Sync()
+            win.Unlock_all()
+            array.flags.writeable = False
+            shared.add_column(array, name=name, copy=False)
+            if not np.shares_memory(np.asarray(shared[name]), array):
+                raise RuntimeError(f'Unexpected copy of shared BGS column {name}')
+        del original
+        yield shared
+    except Exception:
+        # A rank-local failure must not strand peers in a collective/free.
+        if comm.size > 1:
+            comm.Abort(1)
+        raise
+    finally:
+        del shared
+        node.Barrier()
+        for win in reversed(windows):
+            win.Free()
+        node.Free()
+
+
+def cluster_partition_indices(nclusters, rank, size):
+    """Disjoint round-robin ownership with counts differing by at most one."""
+    return np.arange(rank, nclusters, size, dtype=int)
+
+
+def match_clusters_shared(rm_clus, rm_gal, comm, bgs_path, shard_dir, batch_size=100):
+    """Parallel matching with per-batch disk shards, then a rank-zero merge.
+
+    Shards are diagnostic intermediates, not an automatic resume protocol.
+    A fresh directory is required to prevent mixing runs.
+    """
+    if batch_size < 1:
+        raise ValueError('batch_size must be positive')
+    start = time.monotonic()
+    rank, size = comm.rank, comm.size
+    shard_dir = Path(shard_dir)
+    if rank == 0:
+        shard_dir.mkdir(parents=True, exist_ok=False)
+        if len(np.unique(rm_clus['ID'])) != len(rm_clus):
+            raise ValueError('Cluster IDs must be unique before partitioning')
+        subsets = [rm_clus[cluster_partition_indices(len(rm_clus), r, size)] for r in range(size)]
+        member_subsets = [rm_gal[np.isin(rm_gal['ID'], subset['ID'])] for subset in subsets]
+    else:
+        subsets = member_subsets = None
+    local_clusters = comm.scatter(subsets, root=0)
+    local_members = comm.scatter(member_subsets, root=0)
+    del subsets, member_subsets
+    files, npairs = [], 0
+    mpi_print(rank, f'assigned {len(local_clusters)} clusters for matching')
+    with shared_bgs_catalog(comm, bgs_path) as bgs:
+        coords = (SkyCoord(ra=bgs['RA_BGS']*u.deg, dec=bgs['DEC_BGS']*u.deg)
+                  if len(local_clusters) else None)
+        for offset in range(0, len(local_clusters), batch_size):
+            subset = local_clusters[offset:offset+batch_size]
+            matches = match_bgs_to_clusters_projected(subset, bgs, bgs_coord=coords)
+            if len(matches):
+                members = local_members[np.isin(local_members['ID'], subset['ID'])]
+                matches = attach_redmapper_member_match(matches, members)
+                path = shard_dir / f'rank_{rank:04d}_batch_{offset//batch_size:05d}.pickle'
+                temporary = path.with_suffix('.tmp')
+                with temporary.open('xb') as handle:
+                    pickle.dump(matches, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                temporary.replace(path)
+                files.append(str(path))
+                npairs += len(matches)
+            mpi_print(rank, f'matching processed {min(offset+batch_size, len(local_clusters))}/'
+                      f'{len(local_clusters)} clusters, {npairs} pairs so far')
+        del coords
+    records = comm.gather(dict(rank=rank, assigned_clusters=len(local_clusters),
+                               cluster_ids=np.asarray(local_clusters['ID']).astype(str).tolist(),
+                               pairs=npairs, seconds=time.monotonic()-start, files=files), root=0)
+    if rank != 0:
+        return None
+    assigned = [key for record in records for key in record['cluster_ids']]
+    if sorted(assigned) != sorted(np.asarray(rm_clus['ID']).astype(str).tolist()):
+        raise ValueError('Parallel cluster ownership is incomplete or duplicated')
+    parts = [read_pickle_table(Path(path)) for record in records for path in record['files']]
+    if not parts:
+        raise ValueError('No matched pairs across any MPI rank')
+    result = vstack(parts, join_type='exact', metadata_conflicts='silent')
+    result.sort(['ID', 'TARGETID'])
+    if len(unique(result, keys=['ID', 'TARGETID'])) != len(result):
+        raise ValueError('Duplicate cluster/galaxy pairs across matching shards')
+    (shard_dir / 'matching_summary.json').write_text(json.dumps(records, indent=2)+'\n')
+    return result
 
 
 def attach_redmapper_member_match(
@@ -861,11 +998,15 @@ def main(argv=()) -> int:
     parser.add_argument('--output-prefix', type=Path,
                         help='New output prefix; existing files are never overwritten')
     parser.add_argument('--rm-input', type=Path, default=RM_PICKLE)
+    parser.add_argument('--parallel-matching', action='store_true',
+                        help='Share BGS on one node and split clusters across MPI ranks')
+    parser.add_argument('--match-batch-size', type=int, default=100,
+                        help='Clusters per matching batch within each rank')
     parser.add_argument('--max-clusters', type=int, default=0,
                         help='Limit cluster count for a smoke test; 0 means all')
     args = parser.parse_args(argv)
-    if args.max_clusters < 0:
-        parser.error('--max-clusters must be >= 0')
+    if args.max_clusters < 0 or args.match_batch_size < 1:
+        parser.error('Require max-clusters >= 0 and match-batch-size >= 1')
     prefix = args.output_prefix or OUTPUT_DIR / (
         'bgs_clus_RM_gal_matched_precontinuum' if args.counts_only
         else 'bgs_clus_RM_gal_matched_with_weights')
@@ -875,6 +1016,11 @@ def main(argv=()) -> int:
     if any(p.exists() for p in paths):
         raise FileExistsError('Choose a new --output-prefix; outputs already exist')
     comm, rank, size = mpi_context()
+    if args.parallel_matching and comm is None:
+        raise RuntimeError('--parallel-matching requires mpi4py, including for a one-rank test')
+    # Fail before expensive random counting if the saved LF calibration is missing.
+    if ADD_LF_WEIGHT_COLUMNS:
+        read_lf_fit_summary(LF_SUMMARY_CSV)
     if rank == 0:
         print(f"Running with {size} MPI rank(s)")
         print("Loading redMaPPer catalog")
@@ -885,28 +1031,29 @@ def main(argv=()) -> int:
         print(f"redMaPPer clusters: {len(rm_clus):,}")
         print(f"redMaPPer member rows: {len(rm_gal):,}")
 
-        print("Loading BGS catalog")
-        bgs = load_bgs_catalog(BGS_CATALOG)
-        print(f"BGS rows: {len(bgs):,}")
-
-        print("Matching BGS galaxies to redMaPPer cluster centers")
-        bgs_matched = match_bgs_to_clusters_projected(rm_clus, bgs)
-        print(f"Matched cluster/BGS pairs: {len(bgs_matched):,}")
-        print(
-            "Matched redMaPPer cluster fraction: "
-            f"{len(unique(bgs_matched, keys='ID')) / len(rm_clus):.3f}"
-        )
-
-        print("Matching BGS rows to redMaPPer member-galaxy rows")
-        bgs_matched = attach_redmapper_member_match(bgs_matched, rm_gal)
-        print(
-            "Rows flagged as redMaPPer members: "
-            f"{np.count_nonzero(bgs_matched['RM_gal_flag']):,}"
-        )
+        if not args.parallel_matching:
+            print("Loading BGS catalog")
+            bgs = load_bgs_catalog(BGS_CATALOG)
+            print(f"BGS rows: {len(bgs):,}")
+            bgs_matched = match_bgs_to_clusters_projected(rm_clus, bgs)
+            if not len(bgs_matched):
+                raise ValueError('No matched BGS candidates')
+            bgs_matched = attach_redmapper_member_match(bgs_matched, rm_gal)
+            del bgs
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     else:
         rm_clus = None
+        rm_gal = None
         bgs_matched = None
+
+    if args.parallel_matching:
+        bgs_matched = match_clusters_shared(rm_clus, rm_gal, comm, BGS_CATALOG,
+                                           Path(str(prefix)+'_matching_shards'),
+                                           args.match_batch_size)
+    if rank == 0:
+        print(f'Matched cluster/BGS pairs: {len(bgs_matched):,}', flush=True)
+        print(f'RM member pairs: {np.count_nonzero(bgs_matched["RM_gal_flag"]):,}', flush=True)
+    del rm_gal
 
     if comm is not None:
         rm_clus = comm.bcast(rm_clus, root=0)

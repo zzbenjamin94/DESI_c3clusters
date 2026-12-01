@@ -1,7 +1,7 @@
 #!/bin/bash
 #PBS -N richness-full
 #PBS -q small
-#PBS -l nodes=1:ppn=4
+#PBS -l nodes=1:ppn=8
 #PBS -l mem=128gb
 #PBS -l walltime=24:00:00
 #PBS -j oe
@@ -13,11 +13,17 @@ OUT="catalogs/gravity_full_${PBS_JOBID}"
 mkdir -p "$OUT"
 exec > >(tee "$OUT/run.log") 2>&1
 trap 'status=$?; echo "exit=$status elapsed=${SECONDS}s"' EXIT
-"$PYTHON" -u make_catalogs/make_RM_cluster_member_combined.py \
-  --output "$OUT/redmapper_catalog_mem_combined.pkl"
-mpirun -np 4 --hostfile "${PBS_NODEFILE:?Missing PBS allocation}" \
+echo "Ranks=${PBS_NP:-8}; requested cluster limit=${MAX_CLUSTERS:-0} (0=all)"
+if [ -z "${RM_INPUT:-}" ]; then
+  "$PYTHON" -u make_catalogs/make_RM_cluster_member_combined.py \
+    --max-clusters "${MAX_CLUSTERS:-0}" --output "$OUT/redmapper_catalog_mem_combined.pkl"
+  RM_INPUT="$OUT/redmapper_catalog_mem_combined.pkl"
+fi
+# Matching uses all ranks; four random files use four active counting ranks.
+mpirun -np "${PBS_NP:-8}" --hostfile "${PBS_NODEFILE:?Missing PBS allocation}" \
   "$PYTHON" -u make_catalogs/projection_match_catalogs.py \
-  --rm-input "$OUT/redmapper_catalog_mem_combined.pkl" --counts-only \
+  --rm-input "$RM_INPUT" --max-clusters "${MAX_CLUSTERS:-0}" --counts-only \
+  --parallel-matching --match-batch-size 100 \
   --output-prefix "$OUT/matched_precontinuum"
-echo "Full weighted candidate catalog ready: $OUT/matched_precontinuum.fits"
+echo "Weighted candidate catalog ready: $OUT/matched_precontinuum.fits"
 echo "Run continuum experiments separately after inspecting the catalog."

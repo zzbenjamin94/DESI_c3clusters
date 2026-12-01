@@ -13,7 +13,7 @@
 8. `inspect_richness_continuum.ipynb`: review continuum diagnostics and catalogs.
 
 See `CONTINUUM_WORKFLOW.md` for commands and current central-identity limitations.
-See `GRAVITY_RUN.md` for pulling, a single-core PBS test, and a four-rank full run.
+See `GRAVITY_RUN.md` for pulling, a single-core PBS test, and the full MPI run.
 
 ## Supporting tools retained
 
