@@ -25,7 +25,8 @@ def floats(table, key):
     return np.ma.asarray(table[key], dtype=float).filled(np.nan)
 
 
-def legacy_continuum(binBoundaries, binCent, offsets):
+def legacy_continuum(binBoundaries, binCent, offsets,
+                     degree=CONTINUUM_DEGREE, median_window=CONTINUUM_MEDIAN_WINDOW):
     """Legacy fitting procedure with updated degree and median-window settings."""
     from astropy import units as u
     from astropy.modeling.models import Chebyshev1D
@@ -36,13 +37,24 @@ def legacy_continuum(binBoundaries, binCent, offsets):
     pdf, _ = np.histogram(offsets, bins=binBoundaries, density=True)
     spectrum = Spectrum1D(flux=pdf * u.Jy, spectral_axis=binCent * u.um)
     model = fit_generic_continuum(
-        spectrum, model=Chebyshev1D(CONTINUUM_DEGREE), median_window=CONTINUUM_MEDIAN_WINDOW,
+        spectrum, model=Chebyshev1D(degree), median_window=median_window,
         exclude_regions=[SpectralRegion(-0.02 * u.um, 0.02 * u.um)],
     )
     return np.asarray(model(binCent * u.um).value, dtype=float)
 
 
-def prepare_stages(table, continuum_estimator=None):
+def candidate_mask(table):
+    """Exclude an explicitly identified central, never a proximity/redshift proxy."""
+    mask = richness_analysis_mask(table)
+    if "IS_CENTRAL" in table.colnames:
+        central = table["IS_CENTRAL"]
+        if np.any(np.ma.getmaskarray(central)) or np.asarray(central).dtype.kind != "b":
+            raise ValueError("IS_CENTRAL must be an unmasked boolean identity flag")
+        mask &= ~np.asarray(central)
+    return mask
+
+
+def prepare_stages(table, continuum_estimator=None, counts_only=False):
     required = {"ID", "Z_SPEC_central", "Z_BGS", "LAMBDA",
                 "COMP_WEIGHT", "GEOMETRIC_WEIGHT", "LF_WEIGHT"}
     missing = required - set(table.colnames)
@@ -58,7 +70,7 @@ def prepare_stages(table, continuum_estimator=None):
         bad = ~np.isclose(values, values[first][inverse], rtol=1e-10, atol=1e-12, equal_nan=True)
         if np.any(bad):
             raise ValueError(f"{key} varies within cluster IDs {ids[np.unique(inverse[bad])][:5]}")
-    science = richness_analysis_mask(table)
+    science = candidate_mask(table)
     tab = table[science]
     if not len(tab):
         raise ValueError("No candidate rows pass the science redshift/offset cuts")
@@ -80,7 +92,8 @@ def prepare_stages(table, continuum_estimator=None):
     offsets = normalized_redshift_offset(tab)
     custom_continuum = continuum_estimator is not None
     continuum_estimator = continuum_estimator or legacy_continuum
-    continuum = continuum_estimator(bins.bin_boundaries, bins.bin_centers, offsets)
+    continuum = (np.zeros_like(bins.bin_centers) if counts_only else
+                 continuum_estimator(bins.bin_boundaries, bins.bin_centers, offsets))
     if continuum.shape != bins.bin_centers.shape or not np.all(np.isfinite(continuum)):
         raise ValueError("Continuum estimator returned invalid values")
     mass = continuum * bins.bin_widths
@@ -119,6 +132,8 @@ def prepare_stages(table, continuum_estimator=None):
             out["stored_" + key] = values[first]
     all_ids = np.unique(np.asarray(table["ID"]).astype(str))
     audit = {
+        "counts_only": counts_only,
+        "central_exclusion": "IS_CENTRAL" if "IS_CENTRAL" in table.colnames else "not_available",
         "continuum_settings": {
             "estimator": "custom" if custom_continuum else "specutils_chebyshev",
             "degree": None if custom_continuum else CONTINUUM_DEGREE,
@@ -145,10 +160,16 @@ def prepare_stages(table, continuum_estimator=None):
             "The shared continuum induces covariance not included in plotted SEM.",
         ],
     }
+    if counts_only:
+        out.remove_columns([k for k in out.colnames
+                            if k in STAGES or k.startswith("continuum_")])
+        audit["continuum_settings"] = {"estimator": "not_fitted"}
+        for key in ("continuum_pdf", "continuum_integral", "nonpositive_stage_counts"):
+            audit.pop(key, None)
     return out, audit
 
 
-def append_richness_to_matched(table, diagnostic_dir, continuum_estimator=None):
+def append_richness_to_matched(table, diagnostic_dir, continuum_estimator=None, counts_only=False):
     """Annotate every parent row without cutting the broad matched dataset.
 
     Richness is evaluated only on science-selected candidates. Clusters with
@@ -159,8 +180,12 @@ def append_richness_to_matched(table, diagnostic_dir, continuum_estimator=None):
         report_dir = write_report(summary, flagged, affected, diagnostic_dir)
         raise ValueError(f"Invalid weights or probabilities; inspect {report_dir / 'summary.json'}. "
                          "No rows were dropped, no weights changed, and no richness outputs overwritten.")
-    clusters, audit = prepare_stages(table, continuum_estimator=continuum_estimator)
+    clusters, audit = prepare_stages(table, continuum_estimator=continuum_estimator,
+                                     counts_only=counts_only)
     out = table.copy()
+    if counts_only:
+        stale = set(STAGES) | {"lambda_spec_noproj", "lambda_spec_noproj_weighted"}
+        out.remove_columns([k for k in out.colnames if k in stale or k.startswith("continuum_")])
     ids = np.asarray(out['ID']).astype(str)
     cluster_ids = np.asarray(clusters['ID']).astype(str)
     available = np.isin(ids, cluster_ids)
@@ -173,7 +198,8 @@ def append_richness_to_matched(table, diagnostic_dir, continuum_estimator=None):
         values[available] = np.asarray(clusters[key], dtype=float)[index]
         out[key] = values
     out['RICHNESS_AVAILABLE'] = available
-    out['RICHNESS_ANALYSIS_ROW'] = richness_analysis_mask(table)
+    out['RICHNESS_ANALYSIS_ROW'] = candidate_mask(table)
+    out['CONTINUUM_APPLIED'] = np.full(len(out), not counts_only)
     aliases = {
         'lambda_spec_noproj': STAGES[0],
         'lambda_spec_noproj_weighted': STAGES[2],
@@ -181,9 +207,11 @@ def append_richness_to_matched(table, diagnostic_dir, continuum_estimator=None):
         'lambda_spec_proj_weighted': 'lambda_spec_proj_geo_comp_lf',
     }
     for alias, source in aliases.items():
+        if source not in out.colnames:
+            continue
         out[alias] = out[source].copy()
     out.meta['RICHVER'] = 1
-    if continuum_estimator is None:
+    if continuum_estimator is None and not counts_only:
         out.meta['CONTDEG'] = CONTINUUM_DEGREE
         out.meta['CONTWIN'] = CONTINUUM_MEDIAN_WINDOW
     return out, audit

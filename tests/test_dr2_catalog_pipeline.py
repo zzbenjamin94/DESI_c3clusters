@@ -101,6 +101,20 @@ class TestRichnessPostprocessingSelection(unittest.TestCase):
 
 
 class TestDR2CatalogLoading(unittest.TestCase):
+    def test_gravity_full_catalog_and_validator_accept_z_not4clus(self):
+        from make_catalogs.validate_dr2_catalogs import ValidationReport, validate_bgs_file
+        source = Table({'TARGETID': [1], 'RA': [10.], 'DEC': [0.],
+                        'Z_not4clus': [.2], 'PROB_OBS': [.5], 'FLUX_R': [10.]})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'BGS_BRIGHT_full.dat.fits'
+            source.write(path)
+            loaded = pipeline.load_bgs_catalog(Path(tmpdir))
+            report = ValidationReport()
+            validate_bgs_file(path, 10, False, report)
+        np.testing.assert_allclose(loaded['Z_BGS'], [.2])
+        np.testing.assert_allclose(loaded['COMP_WEIGHT'], [2.])
+        self.assertEqual(report.failures, [])
+
     def test_load_bgs_catalog_standardizes_columns_and_computes_weight(self):
         source = Table()
         source["TARGETID"] = [101, 102, 103, 104, 105]
@@ -225,7 +239,10 @@ class TestDR2Weights(unittest.TestCase):
             int(group["ID"][0]): float(group["LF_WEIGHT"][0])
             for group in weighted.group_by("ID").groups
         }
-        self.assertAlmostEqual(cluster_weights[1], 1.0, places=10)
+        # The RM-adjusted 0.2 L* reference is brighter than the z=0.1 limit.
+        # Do not restore the obsolete floor of one at low redshift.
+        self.assertGreater(cluster_weights[1], 0.0)
+        self.assertLess(cluster_weights[1], 1.0)
         self.assertGreater(cluster_weights[2], cluster_weights[1])
 
 
@@ -256,6 +273,24 @@ class TestProjectedMatching(unittest.TestCase):
 
 
 class TestGeometricCoverage(unittest.TestCase):
+    def test_gravity_random_discovery_and_four_file_normalization(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            for i in range(5):
+                (directory / f'BGS_BRIGHT_{i}_full.ran.fits').touch()
+            (directory / 'BGS_BRIGHT_full.dat.fits').touch()
+            files = pipeline.discover_random_files(directory)
+        self.assertEqual([f.name for f in files],
+                         [f'BGS_BRIGHT_{i}_full.ran.fits' for i in range(4)])
+        clusters = Table({'ID': [1], 'RA_central': [10.], 'DEC_central': [0.],
+                          'Z_SPEC_central': [.2]})
+        theta = pipeline.angular_radius_deg_from_hmpc(
+            pipeline.PROJECTED_APERTURE_HMPC, clusters['Z_SPEC_central'])
+        counts = .8 * np.pi * theta**2 * pipeline.RANDOM_DENSITY_PER_DEG2 * len(files)
+        geo = pipeline.build_geo_table(clusters, counts, len(files))
+        np.testing.assert_allclose(geo['GEOMETRIC_FRACTION'], [.8])
+        np.testing.assert_array_equal(geo['N_random_files_GEOMETRIC_FRACTION'], [4])
+
     def test_geo_fraction_has_known_answer(self):
         clusters = Table()
         clusters["ID"] = [1, 2]

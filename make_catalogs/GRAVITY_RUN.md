@@ -1,0 +1,95 @@
+# Gravity: single-core test, then full MPI matching
+
+## Pull
+
+```bash
+cd ~/DESI/Projection
+git status --short
+git pull --ff-only origin richness-trend-analysis
+```
+
+If local changes block pulling, stop and preserve them; do not reset them.
+Catalogs are not transferred by Git.
+
+## Required files
+
+Inside `catalogs/`:
+- `dr8_run_redmapper_v5.10_lgt5_catalog.fit`
+- `dr8_run_redmapper_v5.10_lgt5_catalog_members.fit`
+- `bgs_direct_lf_logL_global_vmax_schechter_fit_summary.csv`
+
+Inside `/home/yunzhegu/data/desi/dr2/lss/v2/`:
+- `BGS_BRIGHT_full.dat.fits`
+- `BGS_BRIGHT_0_full.ran.fits` through `BGS_BRIGHT_3_full.ran.fits`
+
+The modified member catalog is not selected. Environment `desi-gravity` and
+mpi4py must already work with the compiler/MPI modules in
+`environments/gravity/activate.sh`.
+
+## Single-core test
+
+From the repository root:
+```bash
+qsub make_catalogs/run_richness_smoke_gravity.pbs
+qstat -u "$USER"
+```
+
+This requests one core, 64 GB, up to three hours in debug. It samples 25 RM
+clusters using seed 42, searches BGS centrals, then produces weighted candidates.
+The sample can shrink after final spectroscopic-redshift/coverage requirements.
+This is a small CLUSTER test, not a small I/O test: full BGS/random inputs are
+still read. No promise of a sub-20-minute runtime. Use a compute allocation.
+
+Results: `catalogs/gravity_smoke_JOBID/`, including `run.log`,
+`matched_precontinuum.fits` and its richness audit JSON. Look for exit=0,
+nonzero matched rows, sensible coverage, and positive finite correction weights.
+A failure due to zero coverage/invalid weights requires investigation, not
+silently replacing weights with zero or one.
+
+## Full MPI run
+
+After checking the smoke test:
+```bash
+qsub make_catalogs/run_richness_full_gravity.pbs
+qstat -u "$USER"
+```
+
+Four ranks, one node, 128 GB, 24-hour cap (not a runtime estimate).
+The intermediary preparation is serial. Matching is on rank 0; the four random
+files are distributed over four ranks. More ranks will not accelerate that stage.
+Outputs are under `catalogs/gravity_full_JOBID/`. Existing catalogs are not
+overwritten. Native MPI and PBS submission must be validated on Gravity; the
+local tests do not establish remote compatibility.
+
+## Continuum after reviewing counts
+
+Inside a single-core compute allocation with the environment activated:
+```bash
+python make_catalogs/test_richness_continuum.py \
+  --input catalogs/gravity_full_JOBID/matched_precontinuum.fits \
+  --output catalogs/continuum_tests/gravity_JOBID_n100_d6_w5 \
+  --target-clusters 100 --degree 6 --window 5 --bootstrap 100
+```
+
+Replace JOBID with the actual ID. Inspect using
+`inspect_richness_continuum.ipynb`; do not automatically adopt a configuration
+with negative/unstable continua.
+
+## Release mappings and scope
+
+The new companion script and notebook use MEM_MATCH_ID for cluster joins,
+LAMBDA_CHISQ for RM richness, BCG_SPEC_Z for SDSS central spectroscopy,
+ZSPEC for member spectroscopy, and r-band index 2 of MODEL_MAG/MODEL_MAGERR.
+Member ID is retained as RM_MEMBER_ID, not used as the cluster join key.
+The distance for central searching uses SDSS z when valid, otherwise Z_LAMBDA;
+only BGS/SDSS spectroscopy can become the final cluster redshift.
+
+Central-member identity compares positive PHOTOID values within each cluster.
+Matched central members are flagged and excluded from continuum/counts, but
+remain in the broad parent catalog. Unmatched BGS candidates are not designated
+centrals by position or equal redshift. Review identity-match completeness.
+No extra ZWARN/DELTACHI2/SPECTYPE quality cuts have been introduced.
+Full runs select final central spectroscopic redshifts in [0.1, 0.35).
+
+PBS syntax follows the Gravity documentation:
+https://gravity.sjtu.edu.cn/doc/#/Basic/Job

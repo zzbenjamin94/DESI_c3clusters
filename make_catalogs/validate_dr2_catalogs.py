@@ -1,4 +1,4 @@
-"""Validate the real DR2 BGS data and random catalogs on NERSC.
+"""Validate the real DR2 BGS data and random catalogs on Gravity.
 
 The default mode uses memory-mapped FITS access and samples rows spread across
 each file. Use ``--full-data-scan`` to scan every BGS row after the sampled
@@ -18,16 +18,16 @@ from astropy.units import UnitsWarning
 
 
 DEFAULT_BGS_DIR = Path(
-    "/global/cfs/cdirs/desi/survey/catalogs/DA2/LSS/loa-v1/LSScats/v2.1"
+    "/home/yunzhegu/data/desi/dr2/lss/v2"
 )
-DEFAULT_BGS_FILE = DEFAULT_BGS_DIR / "BGS_BRIGHT_full_noveto.dat.fits"
-DEFAULT_RANDOM_PATTERN = "BGS_BRIGHT_*_full.ran.fits"
+DEFAULT_BGS_FILE = DEFAULT_BGS_DIR / "BGS_BRIGHT_full.dat.fits"
+DEFAULT_RANDOM_PATTERN = "BGS_BRIGHT_[0-3]_full.ran.fits"
+REDSHIFT_COLUMNS = ("Z", "Z_not4clus", "Z_NOT4CLUS", "Z_COSMO", "Z_RR", "Z_DESI")
 
 REQUIRED_DATA_COLUMNS = {
     "TARGETID",
     "RA",
     "DEC",
-    "Z",
     "PROB_OBS",
     "FLUX_R",
 }
@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--random-dir", type=Path, default=DEFAULT_BGS_DIR)
     parser.add_argument("--random-pattern", default=DEFAULT_RANDOM_PATTERN)
     parser.add_argument("--sample-rows", type=int, default=100_000)
-    parser.add_argument("--max-random-files", type=int, default=3)
+    parser.add_argument("--max-random-files", type=int, default=4)
     parser.add_argument(
         "--full-data-scan",
         action="store_true",
@@ -94,7 +94,8 @@ def summarize_data_rows(rows, report: ValidationReport, label: str) -> None:
     n = len(rows)
     ra = np.asarray(rows["RA"], dtype=float)
     dec = np.asarray(rows["DEC"], dtype=float)
-    redshift = np.asarray(rows["Z"], dtype=float)
+    z_column = next(key for key in REDSHIFT_COLUMNS if key in rows.dtype.names)
+    redshift = np.asarray(rows[z_column], dtype=float)
     prob_obs = np.asarray(rows["PROB_OBS"], dtype=float)
     flux_r = np.asarray(rows["FLUX_R"], dtype=float)
     targetid = np.asarray(rows["TARGETID"])
@@ -114,6 +115,7 @@ def summarize_data_rows(rows, report: ValidationReport, label: str) -> None:
 
     print(f"\n{label}")
     print(f"Rows inspected: {n:,}")
+    print(f"Redshift column: {z_column}")
     print(f"Valid coordinates: {np.count_nonzero(valid_coord):,} ({np.mean(valid_coord):.4%})")
     print(f"Plausible 0<Z<1: {np.count_nonzero(plausible_z):,} ({np.mean(plausible_z):.4%})")
     print(f"Sentinel/non-analysis Z: {np.count_nonzero(sentinel_z):,} ({np.mean(sentinel_z):.4%})")
@@ -145,6 +147,8 @@ def validate_bgs_file(path: Path, sample_rows: int, full_scan: bool, report: Val
         hdu = table_hdu(hdul)
         names = set(hdu.columns.names)
         missing = sorted(REQUIRED_DATA_COLUMNS - names)
+        if not any(key in names for key in REDSHIFT_COLUMNS):
+            missing.append("redshift (one of " + ", ".join(REDSHIFT_COLUMNS) + ")")
         report.check(not missing, f"BGS data contains required columns; missing={missing}")
         if missing:
             return

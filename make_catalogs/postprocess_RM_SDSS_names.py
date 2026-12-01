@@ -1,5 +1,5 @@
 """
-Postprocess an existing RM_SDSS_df.pkl into readable column names.
+Postprocess an existing redmapper_catalog_mem_combined.pkl into readable column names.
 
 This is for the case where the raw redMaPPer FITS catalogs are no longer
 available, but the merged pickle made by mem_galaxy_2ddist_SDSS.ipynb already
@@ -28,12 +28,10 @@ from astropy.table import Table
 # Configuration
 # -----------------------------------------------------------------------------
 
-REPO_ROOT = Path("/global/homes/z/zzhang13/DESI/Projection")
-if not REPO_ROOT.exists():
-    REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CATALOG_DIR = REPO_ROOT / "catalogs"
-INPUT_PICKLE = CATALOG_DIR / "RM_SDSS_df.pkl"
+INPUT_PICKLE = CATALOG_DIR / "redmapper_catalog_mem_combined.pkl"
 BACKUP_PICKLE = CATALOG_DIR / "RM_SDSS_df_legacy_xy.pkl"
 OUTPUT_PICKLE = INPUT_PICKLE
 

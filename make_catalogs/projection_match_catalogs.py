@@ -61,9 +61,7 @@ except ImportError:
 # Configuration
 # -----------------------------------------------------------------------------
 
-REPO_ROOT = Path("/global/homes/z/zzhang13/DESI/Projection")
-if not REPO_ROOT.exists():
-    REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -72,9 +70,9 @@ from make_catalogs.spectroscopic_richness import append_richness_to_matched
 CATALOG_DIR = REPO_ROOT / "catalogs"
 OUTPUT_DIR = CATALOG_DIR
 
-RM_PICKLE = CATALOG_DIR / "RM_SDSS_df.pkl"
-BGS_LSSCAT_DIR = Path("/global/cfs/cdirs/desi/survey/catalogs/DA2/LSS/loa-v1/LSScats/v2.1")
-BGS_CATALOG = BGS_LSSCAT_DIR / "BGS_BRIGHT_full_noveto.dat.fits"
+RM_PICKLE = CATALOG_DIR / "redmapper_catalog_mem_combined.pkl"
+BGS_LSSCAT_DIR = Path("/home/yunzhegu/data/desi/dr2/lss/v2")
+BGS_CATALOG = BGS_LSSCAT_DIR / "BGS_BRIGHT_full.dat.fits"
 RANDOM_DIR = BGS_LSSCAT_DIR
 
 OUTPUT_PICKLE = OUTPUT_DIR / "bgs_clus_RM_gal_matched_with_weights.pickle"
@@ -88,13 +86,13 @@ RM_MEMBER_MATCH_MAX_SEP = 0.1 * u.arcsec
 CENTRAL_RADIUS_HMPC = 0.005
 
 RANDOM_DENSITY_PER_DEG2 = 2500.0
-N_RANDOM_FILES = 18
+N_RANDOM_FILES = 4
 RANDOM_PATTERN = "BGS_BRIGHT_{}_full.ran.fits"
 RANDOM_GLOB_PATTERNS = [
-    "BGS_BRIGHT_*_full.ran.fits",
+    "BGS_BRIGHT_[0-3]_full.ran.fits",
 ]
 BGS_DATA_GLOB_PATTERNS = [
-    "BGS_BRIGHT_full_noveto.dat.fits",
+    "BGS_BRIGHT_full.dat.fits",
 ]
 N_KDTREE_WORKERS = 1
 ADD_LF_WEIGHT_COLUMNS = True
@@ -202,7 +200,6 @@ def load_redmapper_catalog(path: Path = RM_PICKLE):
     good = (
         np.isfinite(z_central)
         & (z_central > 0.0)
-        & (rm_data[z_member_col] != rm_data[z_central_col])
     )
     rm_data = rm_data[good]
 
@@ -227,6 +224,11 @@ def load_redmapper_catalog(path: Path = RM_PICKLE):
         table_col(rm_data, "MODEL_MAG_R_member", "MODEL_MAG_R_y"),
         table_col(rm_data, "MODEL_MAGERR_R_member", "MODEL_MAGERR_R_y"),
     ]
+    if 'IS_CENTRAL_MEMBER' in rm_data.colnames:
+        member_cols.append('IS_CENTRAL_MEMBER')
+    for key in ('CENTER_SOURCE', 'CENTER_SEARCH_Z', 'CENTER_SEARCH_SOURCE'):
+        if key in rm_data.colnames:
+            cluster_cols.append(key)
     cluster_cols = list(dict.fromkeys(cluster_cols))
     member_cols = list(dict.fromkeys(member_cols))
 
@@ -252,6 +254,45 @@ def load_redmapper_catalog(path: Path = RM_PICKLE):
             if old in table.colnames and new not in table.colnames:
                 table.rename_column(old, new)
     return rm_clus, rm_gal
+
+
+def select_bgs_centers(rm_clusters, bgs):
+    """Search around original RM positions, using photo-z only for distance.
+
+    Returns one nearest eligible BGS spectrum per cluster, plus search provenance.
+    Does not designate the identity-based RM central or promote photo-z to spec-z.
+    """
+    z = np.ma.asarray(rm_clusters['Z_SPEC'], dtype=float).filled(np.nan)
+    photo = np.ma.asarray(rm_clusters['Z_LAMBDA'], dtype=float).filled(np.nan)
+    spec_ok = np.isfinite(z) & (z > 0) & (z < 1)
+    search_z = np.where(spec_ok, z, photo)
+    ra = np.ma.asarray(rm_clusters['RA'], dtype=float).filled(np.nan)
+    dec = np.ma.asarray(rm_clusters['DEC'], dtype=float).filled(np.nan)
+    valid = np.isfinite(search_z) & (search_z > 0) & (search_z < 1)
+    valid &= np.isfinite(ra) & np.isfinite(dec) & (abs(dec) <= 90)
+    out = Table({'ID': rm_clusters['ID'], 'CENTER_SEARCH_Z': search_z,
+                 'CENTER_SEARCH_SOURCE': np.where(spec_ok, 'SDSS_SPEC', 'RM_PHOTO')})
+    out['CENTER_SEARCH_SOURCE'][~valid] = 'INVALID'
+    for name in ('RA_BGS_CENTER', 'DEC_BGS_CENTER', 'Z_BGS_CENTER', 'center_sep_arcsec'):
+        out[name] = np.full(len(out), np.nan)
+    bz = np.ma.asarray(bgs['Z_BGS'], dtype=float).filled(np.nan)
+    br = np.ma.asarray(bgs['RA_BGS'], dtype=float).filled(np.nan)
+    bd = np.ma.asarray(bgs['DEC_BGS'], dtype=float).filled(np.nan)
+    good = np.isfinite(bz) & (bz > 0) & (bz < 1)
+    good &= np.isfinite(br) & np.isfinite(bd) & (abs(bd) <= 90)
+    if not np.any(valid) or not np.any(good):
+        return out
+    ci, bi = np.flatnonzero(valid), np.flatnonzero(good)
+    centers = SkyCoord(ra[valid]*u.deg, dec[valid]*u.deg)
+    galaxies = SkyCoord(br[good]*u.deg, bd[good]*u.deg)
+    nearest, sep, _ = centers.match_to_catalog_sky(galaxies)
+    radius = angular_radius_deg_from_hmpc(CENTRAL_RADIUS_HMPC, search_z[valid])
+    inside = sep.deg < radius
+    rows, sources = ci[inside], bi[nearest[inside]]
+    for dest, values in [('RA_BGS_CENTER', br), ('DEC_BGS_CENTER', bd), ('Z_BGS_CENTER', bz)]:
+        out[dest][rows] = values[sources]
+    out['center_sep_arcsec'][rows] = sep.arcsec[inside]
+    return out
 
 
 def discover_files(path: Path, patterns: list[str]) -> list[Path]:
@@ -307,7 +348,7 @@ def load_bgs_catalog(path: Path = BGS_CATALOG):
         )
 
     if len(paths) != 1:
-        raise ValueError(f"Expected one DR2 BGS Bright noveto data file, found {len(paths)}: {paths}")
+        raise ValueError(f"Expected one DR2 BGS Bright full data file, found {len(paths)}: {paths}")
 
     print(f"Reading BGS catalog: {paths[0]}")
     bgs = Table.read(paths[0])
@@ -646,6 +687,8 @@ def attach_redmapper_member_match(
     member_cols = [col for col in rm_gal.colnames if col != "ID"]
     for col in member_cols:
         out[col] = np.full(len(out), -1.0)
+    if 'IS_CENTRAL_MEMBER' in rm_gal.colnames:
+        out['IS_CENTRAL'] = np.zeros(len(out), dtype=bool)
 
     if len(out) == 0 or len(rm_gal) == 0:
         return out
@@ -672,6 +715,8 @@ def attach_redmapper_member_match(
         out["RM_gal_flag"][bgs_i] = True
         for col in member_cols:
             out[col][bgs_i] = rm_gal[col][rm_i]
+        if 'IS_CENTRAL_MEMBER' in rm_gal.colnames:
+            out['IS_CENTRAL'][bgs_i] = bool(rm_gal['IS_CENTRAL_MEMBER'][rm_i])
         filled.add(bgs_i)
 
     return out
@@ -808,12 +853,35 @@ def compute_geo_fraction_parallel(rm_clus: Table, comm, rank: int, size: int):
     return build_geo_table(rm_clus, total_counts, total_files_read)
 
 
-def main() -> int:
+def main(argv=()) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--counts-only', action='store_true',
+                        help='Save weighted counts without fitting/subtracting a continuum')
+    parser.add_argument('--output-prefix', type=Path,
+                        help='New output prefix; existing files are never overwritten')
+    parser.add_argument('--rm-input', type=Path, default=RM_PICKLE)
+    parser.add_argument('--max-clusters', type=int, default=0,
+                        help='Limit cluster count for a smoke test; 0 means all')
+    args = parser.parse_args(argv)
+    if args.max_clusters < 0:
+        parser.error('--max-clusters must be >= 0')
+    prefix = args.output_prefix or OUTPUT_DIR / (
+        'bgs_clus_RM_gal_matched_precontinuum' if args.counts_only
+        else 'bgs_clus_RM_gal_matched_with_weights')
+    paths = [Path(str(prefix) + suffix) for suffix in ('.pickle', '.fits', '_richness_audit.json')]
+    if args.output_prefix is None and not args.counts_only:
+        paths = [OUTPUT_PICKLE, OUTPUT_FITS, OUTPUT_RICHNESS_AUDIT]
+    if any(p.exists() for p in paths):
+        raise FileExistsError('Choose a new --output-prefix; outputs already exist')
     comm, rank, size = mpi_context()
     if rank == 0:
         print(f"Running with {size} MPI rank(s)")
         print("Loading redMaPPer catalog")
-        rm_clus, rm_gal = load_redmapper_catalog(RM_PICKLE)
+        rm_clus, rm_gal = load_redmapper_catalog(args.rm_input)
+        if args.max_clusters:
+            rm_clus = rm_clus[:args.max_clusters]
+            rm_gal = rm_gal[np.isin(rm_gal['ID'], rm_clus['ID'])]
         print(f"redMaPPer clusters: {len(rm_clus):,}")
         print(f"redMaPPer member rows: {len(rm_gal):,}")
 
@@ -870,17 +938,25 @@ def main() -> int:
         print("Computing continuum and unweighted / geometry+completeness / LF richness stages")
         bgs_matched, richness_audit = append_richness_to_matched(
             bgs_matched, OUTPUT_DIR / "weight_diagnostics",
+            counts_only=args.counts_only,
         )
-        with OUTPUT_PICKLE.open("wb") as handle:
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        with paths[0].open("xb") as handle:
             pickle.dump(bgs_matched, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        bgs_matched.write(OUTPUT_FITS, overwrite=True)
-        OUTPUT_RICHNESS_AUDIT.write_text(json.dumps(richness_audit, indent=2, allow_nan=False) + "\n")
-        print(f"Saved continuum and richness audit: {OUTPUT_RICHNESS_AUDIT}")
-        print(f"Saved broad parent matched catalog: {OUTPUT_PICKLE}")
-        print(f"Saved broad parent matched catalog: {OUTPUT_FITS}")
+        bgs_matched.write(paths[1], overwrite=False)
+        paths[2].write_text(json.dumps(richness_audit, indent=2, allow_nan=False) + "\n")
+        print(f"Saved: {paths}")
 
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main(None))
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        comm, rank, size = mpi_context()
+        if comm is not None and size > 1:
+            comm.Abort(1)
+        raise

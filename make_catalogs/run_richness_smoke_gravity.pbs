@@ -1,0 +1,21 @@
+#!/bin/bash
+#PBS -N richness-test
+#PBS -q debug
+#PBS -l nodes=1:ppn=1
+#PBS -l mem=64gb
+#PBS -l walltime=03:00:00
+#PBS -j oe
+
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+source environments/gravity/activate.sh
+OUT="catalogs/gravity_smoke_${PBS_JOBID}"
+mkdir -p "$OUT"
+exec > >(tee "$OUT/run.log") 2>&1
+trap 'status=$?; echo "exit=$status elapsed=${SECONDS}s"' EXIT
+"$PYTHON" -u make_catalogs/make_RM_cluster_member_combined.py \
+  --max-clusters 25 --seed 42 --output "$OUT/redmapper_catalog_mem_combined.pkl"
+"$PYTHON" -u make_catalogs/projection_match_catalogs.py \
+  --rm-input "$OUT/redmapper_catalog_mem_combined.pkl" --counts-only \
+  --max-clusters 25 --output-prefix "$OUT/matched_precontinuum"
+echo "Single-core matching test complete: $OUT"
