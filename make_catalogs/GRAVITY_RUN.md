@@ -48,6 +48,44 @@ silently replacing weights with zero or one.
 
 ## Full MPI run
 
+### RM-aperture / 80% coverage rerun (2026-12-03)
+
+The default matcher now uses each cluster's catalog `R_LAMBDA`, interpreted
+as physical h^-1 Mpc. At the adopted central spectroscopic redshift,
+`APERTURE_COMOVING_HMPC = R_LAMBDA * (1 + z)` and
+`RM_APERTURE_DEG = degrees(R_LAMBDA / (h * D_A(z)))`.
+The same aperture is used for BGS selection and random counts, with the
+existing Planck18 cosmology. The physical-distance convention follows
+[redMaPPer's angular-diameter-distance conversion](https://github.com/erykoff/redmapper/blob/main/redmapper/cluster.py).
+This is not an exact reproduction of the original RM angular aperture at
+its photometric redshift; it retains the pipeline's adopted center and spectrum.
+
+Only clusters with finite, newly measured `GEOMETRIC_FRACTION >= 0.8` enter
+the final matched catalog. Values above one from random-count fluctuations
+are retained, not clipped. The original central selection, LF correction,
+fiber weights, broad redshift window and non-exclusive galaxy ownership
+are unchanged.
+
+New matched columns:
+- `RM_APERTURE_HMPC`: physical aperture, equal to catalog `R_LAMBDA`.
+- `APERTURE_COMOVING_HMPC`: equivalent comoving aperture.
+- `RM_APERTURE_DEG`: angular radius used for both galaxies and randoms.
+- `N_RANDOM_EXPECTED_PER_FILE`: expected random count for this aperture;
+  replaces the fixed-radius `Nr_1.5hmpc_expected_per_file` column.
+
+`matched_precontinuum_cluster_coverage.fits` records every input cluster,
+including rejected and zero-pair clusters, with `COVERAGE_ACCEPTED` and
+`N_MATCHED_PAIRS`. The final FITS excludes low-coverage clusters; diagnostic
+matching shards are made before the coverage cut and must not be analyzed
+as the final sample. The richness audit JSON reports coverage selection.
+
+Use the existing full-run command below; its job-specific output directory
+preserves previous runs. An existing combined cluster/member intermediary
+may be reused via `qsub -v RM_INPUT=/absolute/path/to/redmapper_catalog_mem_combined.pkl`.
+It must contain `R_LAMBDA`; invalid/missing radii cause an explicit failure.
+Do not reuse old random coverage or continuum predictions. This launcher
+uses `--counts-only`: refit the continuum from the new matched file afterward.
+
 After checking the smoke test:
 ```bash
 qsub make_catalogs/run_richness_full_gravity.pbs

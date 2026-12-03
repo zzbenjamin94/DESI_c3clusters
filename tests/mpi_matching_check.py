@@ -19,7 +19,7 @@ from make_catalogs import projection_match_catalogs as pipeline
 def fixture():
     clusters = Table(dict(ID=[1,2,3], RA_central=[10.,10.01,90.],
                           DEC_central=[0.,0.,0.], Z_SPEC_central=[.15,.25,.3],
-                          LAMBDA=[10.,30.,50.]))
+                          LAMBDA=[10.,30.,50.], R_LAMBDA=[.5,.8,1.]))
     bgs = Table(dict(TARGETID=[100,101,102,103], RA_BGS=[10.,10.01,10.02,180.],
                      DEC_BGS=[0.,0.,0.,0.], Z_BGS=[.15,.25,.6,.2],
                      PROB_OBS=[1.,.5,.8,1.], COMP_WEIGHT=[1.,2.,1.25,1.]))

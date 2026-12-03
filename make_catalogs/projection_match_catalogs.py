@@ -83,6 +83,7 @@ OUTPUT_RICHNESS_AUDIT = OUTPUT_DIR / "bgs_clus_RM_gal_matched_with_weights_richn
 LF_SUMMARY_CSV = CATALOG_DIR / "bgs_direct_lf_logL_global_vmax_schechter_fit_summary.csv"
 
 PROJECTED_APERTURE_HMPC = 1.5
+MIN_GEOMETRIC_FRACTION = 0.8
 DZ_ABS_MAX = 0.2
 RM_MEMBER_MATCH_MAX_SEP = 0.1 * u.arcsec
 CENTRAL_RADIUS_HMPC = 0.005
@@ -150,6 +151,26 @@ def projected_radius_hmpc(ra1, dec1, z_cluster, ra2, dec2):
     c2 = SkyCoord(ra=np.asarray(ra2) * u.deg, dec=np.asarray(dec2) * u.deg)
     theta_rad = c1.separation(c2).rad
     return theta_rad * comoving_distance_mpc(z_cluster) * H
+
+
+def rm_aperture_comoving_hmpc(clusters):
+    """R_LAMBDA is physical h^-1 Mpc; use the adopted central spectrum for D_A.
+
+    redmapper/cluster.py converts angular separations using cosmo.Da().
+    Keep our existing comoving separation convention by multiplying by (1+z).
+    Invalid radii fail explicitly rather than reverting to a fixed aperture.
+    """
+    radius = np.ma.asarray(clusters['R_LAMBDA'], dtype=float).filled(np.nan)
+    z = np.ma.asarray(clusters['Z_SPEC_central'], dtype=float).filled(np.nan)
+    if np.any(~np.isfinite(radius) | (radius <= 0) | ~np.isfinite(z) | (z <= 0)):
+        raise ValueError('RM aperture requires finite positive R_LAMBDA and central redshift')
+    return radius * (1 + z)
+
+
+def geometric_coverage_mask(table):
+    """Retain >=80% estimated coverage; do not clip random fluctuations above one."""
+    fraction = np.ma.asarray(table['GEOMETRIC_FRACTION'], dtype=float).filled(np.nan)
+    return np.isfinite(fraction) & (fraction >= MIN_GEOMETRIC_FRACTION)
 
 
 def mpi_context():
@@ -610,7 +631,7 @@ def add_lf_weight_columns(table: Table, lf_summary_csv: Path = LF_SUMMARY_CSV) -
 def match_bgs_to_clusters_projected(
     rm_clus: Table,
     bgs: Table,
-    aperture_hmpc: float = PROJECTED_APERTURE_HMPC,
+    aperture_hmpc: float | None = None,
     dz_abs_max: float = DZ_ABS_MAX,
     bgs_coord=None,
 ) -> Table:
@@ -622,7 +643,8 @@ def match_bgs_to_clusters_projected(
        cluster in the sample.
     2. For each candidate pair, compute the projected separation at the cluster
        redshift.
-    3. Keep pairs with R_perp < aperture_hmpc.
+    3. Keep pairs inside each cluster's physical R_LAMBDA. An explicit
+       aperture_hmpc overrides this with a fixed comoving radius for tests.
     4. Apply a broad redshift-difference sanity cut.
     """
     if not len(rm_clus) or not len(bgs):
@@ -631,7 +653,15 @@ def match_bgs_to_clusters_projected(
     if bgs_coord is None:
         bgs_coord = SkyCoord(ra=bgs["RA_BGS"] * u.deg, dec=bgs["DEC_BGS"] * u.deg)
 
-    theta_deg = angular_radius_deg_from_hmpc(aperture_hmpc, rm_clus["Z_SPEC_central"])
+    radii = (rm_aperture_comoving_hmpc(rm_clus) if aperture_hmpc is None
+             else np.full(len(rm_clus), aperture_hmpc, dtype=float))
+    if np.any(~np.isfinite(radii) | (radii <= 0)):
+        raise ValueError('Aperture radii must be finite and positive')
+    rm_clus = rm_clus.copy()
+    rm_clus['RM_APERTURE_HMPC'] = radii / (1 + np.asarray(rm_clus['Z_SPEC_central']))
+    rm_clus['APERTURE_COMOVING_HMPC'] = radii
+    theta_deg = angular_radius_deg_from_hmpc(radii, rm_clus["Z_SPEC_central"])
+    rm_clus['RM_APERTURE_DEG'] = theta_deg
     max_theta = np.nanmax(theta_deg) * u.deg
     print(f"Angular preselection radius: {max_theta.to(u.arcmin):.3f}")
 
@@ -650,7 +680,7 @@ def match_bgs_to_clusters_projected(
         bgs_pair["RA_BGS"],
         bgs_pair["DEC_BGS"],
     )
-    keep_radius = np.isfinite(rproj_hmpc) & (rproj_hmpc < aperture_hmpc)
+    keep_radius = np.isfinite(rproj_hmpc) & (rproj_hmpc < radii[idx_rm])
 
     rm_pair = rm_pair[keep_radius]
     bgs_pair = bgs_pair[keep_radius]
@@ -917,7 +947,10 @@ def count_randoms_for_rank(cluster_xyz, aperture_chord_radius, random_files, ran
 
 def build_geo_table(rm_clus: Table, total_counts, n_files_read: int) -> Table:
     """Build a cluster-level geometric-fraction table."""
-    theta_deg = angular_radius_deg_from_hmpc(PROJECTED_APERTURE_HMPC, rm_clus["Z_SPEC_central"])
+    if n_files_read <= 0:
+        raise ValueError('Geometric coverage requires at least one random catalog')
+    radii = rm_aperture_comoving_hmpc(rm_clus)
+    theta_deg = angular_radius_deg_from_hmpc(radii, rm_clus["Z_SPEC_central"])
     area_deg2 = np.pi * theta_deg**2
     expected_per_file = area_deg2 * RANDOM_DENSITY_PER_DEG2
     expected_total = expected_per_file * n_files_read
@@ -931,9 +964,12 @@ def build_geo_table(rm_clus: Table, total_counts, n_files_read: int) -> Table:
     out["RA_central"] = rm_clus["RA_central"]
     out["DEC_central"] = rm_clus["DEC_central"]
     out["Z_SPEC_central"] = rm_clus["Z_SPEC_central"]
+    out['RM_APERTURE_HMPC'] = np.asarray(rm_clus['R_LAMBDA'], float)
+    out['APERTURE_COMOVING_HMPC'] = radii
+    out['RM_APERTURE_DEG'] = theta_deg
     out["angRad_deg"] = theta_deg
     out["sq_deg"] = area_deg2
-    out[f"Nr_{PROJECTED_APERTURE_HMPC:g}hmpc_expected_per_file"] = expected_per_file
+    out['N_RANDOM_EXPECTED_PER_FILE'] = expected_per_file
     out["N_random_total"] = total_counts
     out["N_random_files_GEOMETRIC_FRACTION"] = n_files_read
     out["GEOMETRIC_FRACTION"] = geo_frac
@@ -949,7 +985,7 @@ def compute_geo_fraction_parallel(rm_clus: Table, comm, rank: int, size: int):
     counts and converts them into a footprint fraction.
     """
     if rank == 0:
-        theta_deg = angular_radius_deg_from_hmpc(PROJECTED_APERTURE_HMPC, rm_clus["Z_SPEC_central"])
+        theta_deg = angular_radius_deg_from_hmpc(rm_aperture_comoving_hmpc(rm_clus), rm_clus["Z_SPEC_central"])
         theta_rad = np.deg2rad(theta_deg)
         aperture_chord_radius = 2.0 * np.sin(0.5 * theta_rad)
         cluster_xyz = spherical_to_cartesian(rm_clus["RA_central"], rm_clus["DEC_central"])
@@ -1013,7 +1049,8 @@ def main(argv=()) -> int:
     paths = [Path(str(prefix) + suffix) for suffix in ('.pickle', '.fits', '_richness_audit.json')]
     if args.output_prefix is None and not args.counts_only:
         paths = [OUTPUT_PICKLE, OUTPUT_FITS, OUTPUT_RICHNESS_AUDIT]
-    if any(p.exists() for p in paths):
+    coverage_path = Path(str(prefix) + '_cluster_coverage.fits')
+    if any(p.exists() for p in [*paths, coverage_path]):
         raise FileExistsError('Choose a new --output-prefix; outputs already exist')
     comm, rank, size = mpi_context()
     if args.parallel_matching and comm is None:
@@ -1023,6 +1060,7 @@ def main(argv=()) -> int:
         read_lf_fit_summary(LF_SUMMARY_CSV)
     if rank == 0:
         print(f"Running with {size} MPI rank(s)")
+        print('Aperture: physical R_LAMBDA; minimum recalculated geometric fraction: 0.8')
         print("Loading redMaPPer catalog")
         rm_clus, rm_gal = load_redmapper_catalog(args.rm_input)
         if args.max_clusters:
@@ -1061,12 +1099,22 @@ def main(argv=()) -> int:
     geo = compute_geo_fraction_parallel(rm_clus, comm, rank, size)
 
     if rank == 0:
+        geo['COVERAGE_ACCEPTED'] = geometric_coverage_mask(geo)
+        pair_ids, pair_counts = np.unique(bgs_matched['ID'], return_counts=True)
+        count_map = dict(zip(pair_ids, pair_counts))
+        geo['N_MATCHED_PAIRS'] = [count_map.get(cid, 0) for cid in geo['ID']]
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        geo.write(coverage_path, overwrite=False)
+        coverage_audit = dict(minimum=MIN_GEOMETRIC_FRACTION, clusters_input=len(geo),
+                              clusters_accepted=int(np.sum(geo['COVERAGE_ACCEPTED'])),
+                              clusters_rejected=int(np.sum(~geo['COVERAGE_ACCEPTED'])),
+                              table=str(coverage_path), aperture='physical R_LAMBDA at Z_SPEC_central')
         geo_join = geo[
             [
                 "ID",
                 "angRad_deg",
                 "sq_deg",
-                f"Nr_{PROJECTED_APERTURE_HMPC:g}hmpc_expected_per_file",
+                'N_RANDOM_EXPECTED_PER_FILE',
                 "N_random_total",
                 "N_random_files_GEOMETRIC_FRACTION",
                 "GEOMETRIC_FRACTION",
@@ -1076,6 +1124,12 @@ def main(argv=()) -> int:
         geo_values = np.asarray(bgs_matched["GEOMETRIC_FRACTION"], dtype=float)
         n_missing_geo = np.count_nonzero(~np.isfinite(geo_values))
         print(f"Rows missing GEOMETRIC_FRACTION after join: {n_missing_geo:,}")
+        accepted = geometric_coverage_mask(bgs_matched)
+        print(f'Coverage >=80%: keeping {accepted.sum():,}/{len(accepted):,} candidate pairs; '
+              f'{coverage_audit["clusters_accepted"]:,}/{len(geo):,} input clusters', flush=True)
+        bgs_matched = bgs_matched[accepted]
+        if not len(bgs_matched):
+            raise ValueError(f'No candidates pass coverage >=80%; inspect {coverage_path}')
         print("Applying cluster-level LF weights and recomputing TOTAL_WEIGHT")
         bgs_matched = add_lf_weight_columns(bgs_matched)
         print(
@@ -1087,6 +1141,9 @@ def main(argv=()) -> int:
             bgs_matched, OUTPUT_DIR / "weight_diagnostics",
             counts_only=args.counts_only,
         )
+        richness_audit['geometric_selection'] = coverage_audit
+        bgs_matched.meta['APERTURE'] = 'R_LAMBDA physical h^-1 Mpc at central spectroscopic z'
+        bgs_matched.meta['GEOMIN'] = MIN_GEOMETRIC_FRACTION
         prefix.parent.mkdir(parents=True, exist_ok=True)
         with paths[0].open("xb") as handle:
             pickle.dump(bgs_matched, handle, protocol=pickle.HIGHEST_PROTOCOL)

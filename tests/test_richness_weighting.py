@@ -47,7 +47,7 @@ class WeightingTests(unittest.TestCase):
         tab['RM_gal_flag'] = False
         rm = Table({'ID': [10, 20, 30]})
         geo = Table({'ID': [10, 20, 30], 'angRad_deg': [1., 1., 1.], 'sq_deg': [1., 1., 1.],
-                     'Nr_1.5hmpc_expected_per_file': [1., 1., 1.], 'N_random_total': [10, 10, 10],
+                     'N_RANDOM_EXPECTED_PER_FILE': [1., 1., 1.], 'N_random_total': [10, 10, 10],
                      'N_random_files_GEOMETRIC_FRACTION': [1, 1, 1],
                      'GEOMETRIC_FRACTION': 1 / np.array([1.1, 1.2, 1.3])})
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -67,7 +67,11 @@ class WeightingTests(unittest.TestCase):
                                       side_effect=flat_continuum))
             self.assertEqual(matching.main(), 0)
             saved = Table.read(root / 'matched.fits')
-            self.assertEqual(len(saved), len(tab))
+            self.assertEqual(len(saved), 8)
+            self.assertTrue(np.all(saved['GEOMETRIC_FRACTION'] >= .8))
+            self.assertNotIn(30, saved['ID'])
+            coverage = Table.read(root/'bgs_clus_RM_gal_matched_with_weights_cluster_coverage.fits')
+            np.testing.assert_array_equal(coverage['COVERAGE_ACCEPTED'], [True, True, False])
             self.assertEqual(saved.meta['CONTDEG'], 6)
             self.assertEqual(saved.meta['CONTWIN'], 5)
             self.assertTrue((root / 'audit.json').exists())

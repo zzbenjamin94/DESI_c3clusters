@@ -254,6 +254,7 @@ class TestProjectedMatching(unittest.TestCase):
         clusters["DEC_central"] = [2.0]
         clusters["Z_SPEC_central"] = [0.2]
         clusters["LAMBDA"] = [40.0]
+        clusters['R_LAMBDA'] = [.8]
 
         bgs = Table()
         bgs["TARGETID"] = [1, 2, 3, 1]
@@ -273,6 +274,34 @@ class TestProjectedMatching(unittest.TestCase):
 
 
 class TestGeometricCoverage(unittest.TestCase):
+    def test_rm_radius_uses_angular_diameter_distance(self):
+        clusters = Table({'R_LAMBDA': [.5, 1.], 'Z_SPEC_central': [.2, .3]})
+        radius = pipeline.rm_aperture_comoving_hmpc(clusters)
+        np.testing.assert_allclose(radius, [.6, 1.3])
+        theta = pipeline.angular_radius_deg_from_hmpc(radius, clusters['Z_SPEC_central'])
+        expected = np.rad2deg(clusters['R_LAMBDA'] /
+                             (pipeline.COSMO.angular_diameter_distance([.2, .3]).value * pipeline.H))
+        np.testing.assert_allclose(theta, expected)
+        clusters['R_LAMBDA'][0] = np.nan
+        with self.assertRaises(ValueError):
+            pipeline.rm_aperture_comoving_hmpc(clusters)
+
+    def test_coverage_threshold_inclusive_and_nonfinite_rejected(self):
+        table = Table({'GEOMETRIC_FRACTION': [.79, .8, 1.1, np.nan, np.inf, 0.]})
+        np.testing.assert_array_equal(pipeline.geometric_coverage_mask(table),
+                                      [False, True, True, False, False, False])
+
+    def test_matching_uses_per_cluster_radius(self):
+        clusters = Table({'ID': [1, 2], 'RA_central': [0., 0.], 'DEC_central': [0., 0.],
+                          'Z_SPEC_central': [.2, .2], 'R_LAMBDA': [.5, 1.]})
+        angle = pipeline.angular_radius_deg_from_hmpc(.75*1.2, .2)
+        bgs = Table({'TARGETID': [100], 'RA_BGS': [angle], 'DEC_BGS': [0.], 'Z_BGS': [.2]})
+        result = pipeline.match_bgs_to_clusters_projected(clusters, bgs)
+        np.testing.assert_array_equal(result['ID'], [2])
+        np.testing.assert_allclose(result['RM_APERTURE_HMPC'], [1.])
+        np.testing.assert_allclose(result['APERTURE_COMOVING_HMPC'], [1.2])
+        np.testing.assert_allclose(result['R_PROJ_HMPC'], [.9])
+
     def test_gravity_random_discovery_and_four_file_normalization(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             directory = Path(tmpdir)
@@ -283,9 +312,9 @@ class TestGeometricCoverage(unittest.TestCase):
         self.assertEqual([f.name for f in files],
                          [f'BGS_BRIGHT_{i}_full.ran.fits' for i in range(4)])
         clusters = Table({'ID': [1], 'RA_central': [10.], 'DEC_central': [0.],
-                          'Z_SPEC_central': [.2]})
+                          'Z_SPEC_central': [.2], 'R_LAMBDA': [.8]})
         theta = pipeline.angular_radius_deg_from_hmpc(
-            pipeline.PROJECTED_APERTURE_HMPC, clusters['Z_SPEC_central'])
+            pipeline.rm_aperture_comoving_hmpc(clusters), clusters['Z_SPEC_central'])
         counts = .8 * np.pi * theta**2 * pipeline.RANDOM_DENSITY_PER_DEG2 * len(files)
         geo = pipeline.build_geo_table(clusters, counts, len(files))
         np.testing.assert_allclose(geo['GEOMETRIC_FRACTION'], [.8])
@@ -297,9 +326,10 @@ class TestGeometricCoverage(unittest.TestCase):
         clusters["RA_central"] = [10.0, 20.0]
         clusters["DEC_central"] = [0.0, 1.0]
         clusters["Z_SPEC_central"] = [0.2, 0.3]
+        clusters['R_LAMBDA'] = [.5, 1.]
 
         theta = pipeline.angular_radius_deg_from_hmpc(
-            pipeline.PROJECTED_APERTURE_HMPC,
+            pipeline.rm_aperture_comoving_hmpc(clusters),
             clusters["Z_SPEC_central"],
         )
         expected_per_file = np.pi * theta**2 * pipeline.RANDOM_DENSITY_PER_DEG2
