@@ -1,5 +1,42 @@
 # Gravity: single-core test, then full MPI matching
 
+## Current production update: RM-selected redshift (2026-12-03)
+
+This supersedes the historical BGS-central selection instructions below.
+Select on original `BCG_SPEC_Z` when finite and 0 < z < 1, otherwise
+`Z_LAMBDA`. Require 1/6 <= z < 3/11 so the normalized +/-0.1 continuum
+window fits within BGS [0.05, 0.4). No spectroscopic-richness cut is made
+during matching. Keep the original RM position and this adopted redshift
+for aperture conversion, galaxy offsets and cluster LF weights.
+`Z_SPEC_central` retains its legacy name but can now contain photo-z:
+inspect `CENTER_SOURCE` / `RM_SELECTION_SOURCE` to distinguish them.
+BGS candidate positions, redshift and `BGS_CENTER_DZ` are diagnostics only.
+The R_LAMBDA aperture and geometric fraction >=0.8 cut remain active.
+
+Do NOT reuse an old intermediary. Submit from the repository root:
+
+```bash
+git pull --ff-only origin richness-trend-analysis
+qsub -v RM_INPUT=,MAX_CLUSTERS=0 make_catalogs/run_richness_full_gravity.pbs
+qstat -u "$USER"
+```
+
+This generates a fresh job-specific intermediary and matched catalog.
+Refit continuum afterward; do not reuse old continuum values.
+
+## Follow-up after production completes
+
+- Validate the new matched catalog and refit the adaptive z/RM continuum.
+- Refit richness relations with RM >20 and corrected spec >5, then conditional distributions.
+- Match `catalogs/DR6_cluster-catalog_v1.0.fits` to the production RM sample
+  using its RM association flags and RA/DEC, checking redshift consistency,
+  duplicates and ambiguous matches. The uploaded filename says DR6, not DR9;
+  verify release and column definitions before using masses.
+- Retain ACT mass proxy and uncertainties as additional columns, with units
+  and calibration provenance. Test the spec/RM richness correlation at fixed
+  ACT mass and redshift. Treat SZ mass as an independent proxy, not as
+  perfectly projection-free; account for mass scatter and sample selection.
+
 ## Pull
 
 ```bash

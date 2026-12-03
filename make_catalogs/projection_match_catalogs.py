@@ -249,7 +249,9 @@ def load_redmapper_catalog(path: Path = RM_PICKLE):
     ]
     if 'IS_CENTRAL_MEMBER' in rm_data.colnames:
         member_cols.append('IS_CENTRAL_MEMBER')
-    for key in ('CENTER_SOURCE', 'CENTER_SEARCH_Z', 'CENTER_SEARCH_SOURCE'):
+    for key in ('CENTER_SOURCE', 'CENTER_SEARCH_Z', 'CENTER_SEARCH_SOURCE',
+                'RM_SELECTION_Z', 'RM_SELECTION_SOURCE', 'Z_BGS_CENTER',
+                'RA_BGS_CENTER', 'DEC_BGS_CENTER', 'center_sep_arcsec', 'BGS_CENTER_DZ'):
         if key in rm_data.colnames:
             cluster_cols.append(key)
     cluster_cols = list(dict.fromkeys(cluster_cols))

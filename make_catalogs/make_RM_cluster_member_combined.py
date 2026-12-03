@@ -12,19 +12,27 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from make_catalogs.projection_match_catalogs import load_bgs_catalog, select_bgs_centers, BGS_CATALOG
 
+Z_MIN = 1 / 6
+Z_MAX = 3 / 11
+
+
+def adopted_rm_redshift(zspec, photo):
+    """RM/SDSS spectroscopy first; photo-z fallback, never a BGS replacement."""
+    zspec = np.ma.asarray(zspec, dtype=float).filled(np.nan)
+    photo = np.ma.asarray(photo, dtype=float).filled(np.nan)
+    valid = np.isfinite(zspec) & (zspec > 0) & (zspec < 1)
+    return np.where(valid, zspec, photo), np.where(valid, 'SDSS_SPEC', 'RM_PHOTO')
+
 
 def read_rm(clusters_path, members_path, max_clusters=0, seed=42):
     """Map this release explicitly; member ID is NOT the cluster join key."""
     with fits.open(clusters_path, memmap=True) as hdus:
         d = hdus[1].data
         zspec = np.asarray(d['BCG_SPEC_Z'], dtype=float)
-        z = np.where(np.isfinite(zspec) & (zspec > 0) & (zspec < 1), zspec, d['Z_LAMBDA'])
-        selected = np.flatnonzero(np.isfinite(z) & (z >= .1) & (z < .35))
-        # This initial window is deliberately optional: production searches all
-        # valid centers, then applies the science window after BGS replacement.
-        if not max_clusters:
-            selected = np.flatnonzero(np.isfinite(z) & (z > 0) & (z < 1))
-        elif len(selected) > max_clusters:
+        z, redshift_source = adopted_rm_redshift(zspec, d['Z_LAMBDA'])
+        # Full +/-0.1 normalized-redshift continuum window stays in BGS [0.05,0.4).
+        selected = np.flatnonzero(np.isfinite(z) & (z >= Z_MIN) & (z < Z_MAX))
+        if max_clusters and len(selected) > max_clusters:
             selected = np.sort(np.random.default_rng(seed).choice(selected, max_clusters, replace=False))
         c = Table()
         for dest, source in [('ID','MEM_MATCH_ID'), ('LAMBDA','LAMBDA_CHISQ'),
@@ -34,6 +42,8 @@ def read_rm(clusters_path, members_path, max_clusters=0, seed=42):
             c[dest] = d[source][selected]
         c['MODEL_MAG_R_central'] = d['MODEL_MAG'][selected, 2]
         c['MODEL_MAGERR_R_central'] = d['MODEL_MAGERR'][selected, 2]
+        c['RM_SELECTION_Z'] = z[selected]
+        c['RM_SELECTION_SOURCE'] = redshift_source[selected]
     with fits.open(members_path, memmap=True) as hdus:
         d = hdus[1].data
         selected = np.flatnonzero(np.isin(d['MEM_MATCH_ID'], c['ID']))
@@ -59,19 +69,18 @@ def prepare(clusters_path, members_path, bgs_path, output, max_clusters=0, seed=
     c, m = read_rm(clusters_path, members_path, max_clusters, seed)
     centers = select_bgs_centers(c, load_bgs_catalog(bgs_path))
     c = join(c, centers, keys='ID', join_type='left')
-    has_bgs = np.isfinite(c['Z_BGS_CENTER'])
-    c['RA_central'] = np.where(has_bgs, c['RA_BGS_CENTER'], c['RA'])
-    c['DEC_central'] = np.where(has_bgs, c['DEC_BGS_CENTER'], c['DEC'])
-    c['Z_SPEC_central'] = np.where(has_bgs, c['Z_BGS_CENTER'], c['Z_SPEC'])
-    c['CENTER_SOURCE'] = np.where(has_bgs, 'BGS_SPEC', 'SDSS_SPEC')
-    z = np.asarray(c['Z_SPEC_central'])
-    c = c[np.isfinite(z) & (z >= .1) & (z < .35)]
+    # Keep the RM center and adopted RM redshift; BGS matches are diagnostics only.
+    c['RA_central'] = c['RA']
+    c['DEC_central'] = c['DEC']
+    c['Z_SPEC_central'] = c['RM_SELECTION_Z']
+    c['CENTER_SOURCE'] = c['RM_SELECTION_SOURCE']
+    c['BGS_CENTER_DZ'] = (c['Z_BGS_CENTER']-c['RM_SELECTION_Z'])/(1+c['RM_SELECTION_Z'])
     combined = join(c, m, keys='ID', join_type='inner')
     # Compare photometric object IDs within the same cluster, not redshifts.
     combined['IS_CENTRAL_MEMBER'] = ((combined['OBJID_central'] > 0) &
                                     (combined['OBJID_central'] == combined['OBJID_member']))
     if not len(combined):
-        raise ValueError('No clusters with final spectroscopic redshift in [0.1, 0.35)')
+        raise ValueError('No RM-selected clusters/members in continuum-safe [1/6, 3/11)')
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('xb') as f:
         pickle.dump(combined, f, protocol=pickle.HIGHEST_PROTOCOL)
