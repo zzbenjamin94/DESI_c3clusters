@@ -1,0 +1,29 @@
+#!/bin/bash
+#PBS -N richness-fixed1
+#PBS -q small
+#PBS -l nodes=1:ppn=8
+#PBS -l mem=128gb
+#PBS -l walltime=24:00:00
+#PBS -j oe
+
+set -eo pipefail
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+source environments/gravity/activate.sh
+OUT="catalogs/gravity_fixed1_${PBS_JOBID}"
+mkdir -p "$OUT"
+exec > >(tee "$OUT/run.log") 2>&1
+trap 'status=$?; echo "exit=$status elapsed=${SECONDS}s"' EXIT
+echo "Ranks=${PBS_NP:-8}; requested cluster limit=${MAX_CLUSTERS:-0} (0=all)"
+if [ -z "${RM_INPUT:-}" ]; then
+  "$PYTHON" -u make_catalogs/make_RM_cluster_member_combined.py \
+    --max-clusters "${MAX_CLUSTERS:-0}" --output "$OUT/redmapper_catalog_mem_combined.pkl"
+  RM_INPUT="$OUT/redmapper_catalog_mem_combined.pkl"
+fi
+# Matching uses all ranks; four random files use four active counting ranks.
+mpirun -np "${PBS_NP:-8}" --hostfile "${PBS_NODEFILE:?Missing PBS allocation}" \
+  "$PYTHON" -u make_catalogs/projection_match_catalogs.py \
+  --rm-input "$RM_INPUT" --max-clusters "${MAX_CLUSTERS:-0}" --counts-only \
+  --fixed-radius-hmpc 1 --parallel-matching --match-batch-size 100 \
+  --output-prefix "$OUT/matched_precontinuum"
+echo "Weighted candidate catalog ready: $OUT/matched_precontinuum.fits"
+"$PYTHON" -u make_catalogs/finalize_fixed1_richness.py "$OUT"

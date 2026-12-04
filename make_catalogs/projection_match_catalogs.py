@@ -160,7 +160,8 @@ def rm_aperture_comoving_hmpc(clusters):
     Keep our existing comoving separation convention by multiplying by (1+z).
     Invalid radii fail explicitly rather than reverting to a fixed aperture.
     """
-    radius = np.ma.asarray(clusters['R_LAMBDA'], dtype=float).filled(np.nan)
+    key = 'FIXED_RADIUS_HMPC' if 'FIXED_RADIUS_HMPC' in clusters.colnames else 'R_LAMBDA'
+    radius = np.ma.asarray(clusters[key], dtype=float).filled(np.nan)
     z = np.ma.asarray(clusters['Z_SPEC_central'], dtype=float).filled(np.nan)
     if np.any(~np.isfinite(radius) | (radius <= 0) | ~np.isfinite(z) | (z <= 0)):
         raise ValueError('RM aperture requires finite positive R_LAMBDA and central redshift')
@@ -966,7 +967,7 @@ def build_geo_table(rm_clus: Table, total_counts, n_files_read: int) -> Table:
     out["RA_central"] = rm_clus["RA_central"]
     out["DEC_central"] = rm_clus["DEC_central"]
     out["Z_SPEC_central"] = rm_clus["Z_SPEC_central"]
-    out['RM_APERTURE_HMPC'] = np.asarray(rm_clus['R_LAMBDA'], float)
+    out['RM_APERTURE_HMPC'] = radii / (1 + np.asarray(rm_clus['Z_SPEC_central']))
     out['APERTURE_COMOVING_HMPC'] = radii
     out['RM_APERTURE_DEG'] = theta_deg
     out["angRad_deg"] = theta_deg
@@ -1042,7 +1043,12 @@ def main(argv=()) -> int:
                         help='Clusters per matching batch within each rank')
     parser.add_argument('--max-clusters', type=int, default=0,
                         help='Limit cluster count for a smoke test; 0 means all')
+    parser.add_argument('--fixed-radius-hmpc', type=float, help='Override R_LAMBDA with a fixed physical radius in h^-1 Mpc')
     args = parser.parse_args(argv)
+    if args.fixed_radius_hmpc is not None and not (np.isfinite(args.fixed_radius_hmpc) and args.fixed_radius_hmpc > 0):
+        parser.error('fixed radius must be finite and positive')
+    aperture = ('physical R_LAMBDA' if args.fixed_radius_hmpc is None else
+                f'fixed physical {args.fixed_radius_hmpc:g} h^-1 Mpc')
     if args.max_clusters < 0 or args.match_batch_size < 1:
         parser.error('Require max-clusters >= 0 and match-batch-size >= 1')
     prefix = args.output_prefix or OUTPUT_DIR / (
@@ -1062,9 +1068,11 @@ def main(argv=()) -> int:
         read_lf_fit_summary(LF_SUMMARY_CSV)
     if rank == 0:
         print(f"Running with {size} MPI rank(s)")
-        print('Aperture: physical R_LAMBDA; minimum recalculated geometric fraction: 0.8')
+        print(f'Aperture: {aperture}; minimum recalculated geometric fraction: 0.8')
         print("Loading redMaPPer catalog")
         rm_clus, rm_gal = load_redmapper_catalog(args.rm_input)
+        if args.fixed_radius_hmpc is not None:
+            rm_clus['FIXED_RADIUS_HMPC'] = np.full(len(rm_clus), args.fixed_radius_hmpc)
         if args.max_clusters:
             rm_clus = rm_clus[:args.max_clusters]
             rm_gal = rm_gal[np.isin(rm_gal['ID'], rm_clus['ID'])]
@@ -1110,7 +1118,7 @@ def main(argv=()) -> int:
         coverage_audit = dict(minimum=MIN_GEOMETRIC_FRACTION, clusters_input=len(geo),
                               clusters_accepted=int(np.sum(geo['COVERAGE_ACCEPTED'])),
                               clusters_rejected=int(np.sum(~geo['COVERAGE_ACCEPTED'])),
-                              table=str(coverage_path), aperture='physical R_LAMBDA at Z_SPEC_central')
+                              table=str(coverage_path), aperture=aperture)
         geo_join = geo[
             [
                 "ID",
@@ -1144,7 +1152,7 @@ def main(argv=()) -> int:
             counts_only=args.counts_only,
         )
         richness_audit['geometric_selection'] = coverage_audit
-        bgs_matched.meta['APERTURE'] = 'R_LAMBDA physical h^-1 Mpc at central spectroscopic z'
+        bgs_matched.meta['APERTURE'] = aperture
         bgs_matched.meta['GEOMIN'] = MIN_GEOMETRIC_FRACTION
         prefix.parent.mkdir(parents=True, exist_ok=True)
         with paths[0].open("xb") as handle:
